@@ -1,4 +1,4 @@
-name: Build weh-code APK
+name: Build wehcode APKs
 
 on:
   push:
@@ -11,6 +11,24 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - flavor: normal
+            app_id: com.wehcode.app
+            app_name: wehcode
+            apk: wehcode.apk
+          - flavor: pro
+            app_id: com.wehcode.pro
+            app_name: wehcode pro
+            apk: wehcode-pro.apk
+    env:
+      FLAVOR: ${{ matrix.flavor }}
+      APP_ID: ${{ matrix.app_id }}
+      APP_NAME: ${{ matrix.app_name }}
+      APK_NAME: ${{ matrix.apk }}
     steps:
       - uses: actions/checkout@v4
 
@@ -23,51 +41,57 @@ jobs:
           distribution: temurin
           java-version: 21
 
-      - name: Prepare project
+      - name: Install tools
         run: |
-          mkdir -p app/www app/assets
+          sudo apt-get update
+          sudo apt-get install -y patchelf binutils dpkg
+
+      - name: Unpack project
+        run: |
           unzip -o weh-code.zip -d src
-          cp "$(find src -name index.html | head -n 1)" app/www/index.html
-          cd app
+          test -f src/index.html
+          test -d src/native
+          mkdir -p app/www/vendor app/assets
+          cp src/index.html app/www/index.html
+          echo "window.WEH_FLAVOR='${FLAVOR}';" > app/www/flavor.js
+
+      - name: Create Capacitor config and icons
+        working-directory: app
+        run: |
           cat > package.json <<'JSON'
           {
-            "name": "weh-code",
+            "name": "wehcode",
             "version": "1.0.0",
             "private": true,
             "dependencies": {
               "@capacitor/android": "^7.0.0",
               "@capacitor/cli": "^7.0.0",
-              "@capacitor/core": "^7.0.0"
+              "@capacitor/core": "^7.0.0",
+              "@xterm/xterm": "^5.5.0",
+              "@xterm/addon-fit": "^0.10.0"
             },
             "devDependencies": {
               "@capacitor/assets": "^3.0.5"
             }
           }
           JSON
-          cat > capacitor.config.json <<'JSON'
+          cat > capacitor.config.json <<JSON
           {
-            "appId": "com.wehcode.app",
-            "appName": "weh-code",
+            "appId": "${APP_ID}",
+            "appName": "${APP_NAME}",
             "webDir": "www",
-            "backgroundColor": "#080d0a"
+            "backgroundColor": "#0b0b0c"
           }
           JSON
-          python3 - <<'PY'
-          import zlib, struct
-          def png(path, size=1024):
-              raw = b"".join(b"\x00" + b"\x00\x00\x00" * size for _ in range(size))
-              def chunk(t, d):
-                  c = struct.pack(">I", len(d)) + t + d
-                  return c + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
-              data = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
-              open(path, "wb").write(data)
-          for n in ("icon-only", "icon-foreground", "icon-background"):
-              png("assets/" + n + ".png")
-          PY
+          python3 ../src/native/make_icon.py "$FLAVOR" assets
 
-      - name: Install dependencies
+      - name: Install npm packages
         working-directory: app
-        run: npm install
+        run: |
+          npm install
+          cp node_modules/@xterm/xterm/lib/xterm.js www/vendor/xterm.js
+          cp node_modules/@xterm/xterm/css/xterm.css www/vendor/xterm.css
+          cp node_modules/@xterm/addon-fit/lib/addon-fit.js www/vendor/addon-fit.js
 
       - name: Add Android platform
         working-directory: app
@@ -77,6 +101,12 @@ jobs:
         working-directory: app
         run: npx capacitor-assets generate --android --iconBackgroundColor '#000000' --iconBackgroundColorDark '#000000'
 
+      - name: Patch Android project
+        run: python3 src/native/patch_android.py app/android src/native "$APP_ID" "$FLAVOR"
+
+      - name: Fetch Linux runtime and build PTY helper
+        run: bash src/native/fetch_assets.sh app/android src/native "$FLAVOR"
+
       - name: Sync web files
         working-directory: app
         run: npx cap sync android
@@ -85,20 +115,30 @@ jobs:
         working-directory: app/android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew assembleDebug --stacktrace
 
       - name: Rename APK
-        run: cp app/android/app/build/outputs/apk/debug/app-debug.apk weh-code.apk
+        run: cp app/android/app/build/outputs/apk/debug/app-debug.apk "$APK_NAME"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: weh-code-apk
-          path: weh-code.apk
+          name: apk-${{ matrix.flavor }}
+          path: ${{ matrix.apk }}
+
+  release:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: apk-*
+          merge-multiple: true
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ github.run_number }}
-          name: weh-code v${{ github.run_number }}
-          files: weh-code.apk
+          name: wehcode v${{ github.run_number }}
+          files: "*.apk"
